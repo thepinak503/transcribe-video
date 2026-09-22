@@ -559,7 +559,135 @@ if [ "$total" -eq 0 ]; then
     exit 0
 fi
 
-info "Found $total file(s) to process"
+# --- Pre-scan existing transcripts to skip faster ---
+# Scans for existing .txt, .srt, .vtt, .json, .tsv, .lrc, .csv files in target dirs
+# and OUTDIR (if set), then filters all_files to only those needing transcription.
+# This makes the main loop much faster, especially in parallel mode.
+pre_scan_transcripts() {
+    pre_skip_count=0
+    pre_skip_files=()
+    if [ "$SKIP_EXISTING" = true ]; then
+        # Build list of transcript file paths found in relevant directories
+        local -a transcript_files=()
+        local -a roots=()
+        local target resolved
+        for target in "${TARGETS[@]}"; do
+            resolved="$(realpath -q "$target" 2>/dev/null || readlink -f "$target" 2>/dev/null || echo "$target")"
+            if [ -d "$resolved" ]; then
+                roots+=("$resolved")
+            elif [ -f "$resolved" ]; then
+                # Scan parent directory (non-recursive, matching find_files behavior)
+                roots+=("$(dirname "$resolved")")
+            fi
+        done
+        # OUTDIR: transcripts live here when OUTDIR is set
+        if [ -n "$OUTDIR" ] && [ -d "$OUTDIR" ]; then
+            roots+=("$OUTDIR")
+        fi
+
+        # Collect transcript extensions matching requested FORMATS
+        local -a fmt_exts=()
+        local IFS
+        IFS=',' read -ra fmts <<< "$FORMATS"
+        for fmt in "${fmts[@]}"; do
+            case "$fmt" in
+                srt|txt|vtt|json|tsv|lrc|csv) fmt_exts+=("$fmt") ;;
+            esac
+        done
+
+        # Run find for each root to collect matching transcript files
+        local found=0
+        for root in "${roots[@]}"; do
+            [ -d "$root" ] || continue
+            # Build find command: -type f \( -iname "*.srt" -o -iname "*.txt" ... \)
+            local -a find_cmd=(find "$root" -type f)
+            [ "$RECURSIVE" = false ] && find_cmd+=(-maxdepth 1)
+            local first=true
+            for ef in "${fmt_exts[@]}"; do
+                if "$first"; then
+                    find_cmd+=( '(' -iname "*.$ef" )
+                    first=false
+                else
+                    find_cmd+=( -o -iname "*.$ef" )
+                fi
+            done
+            [ "$first" = false ] && find_cmd+=( ')' )
+            while IFS= read -r tf; do
+                [ -n "$tf" ] && transcript_files+=("$tf") && ((found++))
+            done < <("${find_cmd[@]}" 2>/dev/null)
+        done
+
+        # Build per-format stem sets: for each format, store the "stem" (basename without extension)
+        # that indicates a matching transcript exists. Stem rules match output_exists logic:
+        #   - No OUTDIR: stem = dir/file (no ext) for base.srt, or dir/file.ext for base.ext.srt
+        #   - OUTDIR:  stem = OUTDIR/basename (no ext) for OUTDIR/basename.srt, or OUTDIR/basename.ext for OUTDIR/basename.ext.srt
+        # We store entries as "fmt|stem" separated by unit separator for fast pattern matching.
+        local SEP=$'\x1f'  # unit separator (unlikely in filenames)
+        local stems_txt=""
+        for tf in "${transcript_files[@]}"; do
+            local tf_stem="${tf%.*}"   # remove last extension -> e.g. /path/movie or /path/movie.mp4
+            local tf_fmt="${tf##*.}"   # last extension after dot -> srt, txt, etc.
+            # Only process known transcript formats
+            local in_fmts=false
+            for f in "${fmts[@]}"; do
+                if [ "$tf_fmt" = "$f" ]; then
+                    in_fmts=true
+                    break
+                fi
+            done
+            "$in_fmts" || continue
+            # Append "fmt|stem" to the combined string
+            stems_txt="${stems_txt}${tf_fmt}${SEP}${tf_stem}${SEP}"
+        done
+
+        # Now filter all_files: keep only files whose ALL requested formats are ALREADY present
+        local -a new_all_files=()
+        local f fmt c1 c2 skip_this
+        for f in "${all_files[@]}"; do
+            skip_this=0
+            # Determine candidate stems for this file
+            c1=$(get_output_base "$f")            # e.g. /path/movie or OUTDIR/movie
+            if [ -n "$OUTDIR" ]; then
+                c2="$OUTDIR/$(basename "$f")"     # OUTDIR/movie.mp4
+            else
+                c2="$f"                            # /path/movie.mp4 (full path, matches base.ext variant)
+            fi
+
+            # Check each requested format
+            IFS=',' read -ra fmts_arr <<< "$FORMATS"
+            for fmt in "${fmts_arr[@]}"; do
+                # Check if "fmt|c1" or "fmt|c2" exists in stems_txt
+                if [[ "$stems_txt" != *"${fmt}${SEP}${c1}${SEP}"* ]] && [[ "$stems_txt" != *"${fmt}${SEP}${c2}${SEP}"* ]]; then
+                    # This format is NOT already done for this file -> file needs transcription
+                    skip_this=1
+                    break
+                fi
+            done
+            if [ "$skip_this" = 0 ]; then
+                # All formats already exist -> mark as skipped
+                pre_skip_count=$((pre_skip_count + 1))
+                pre_skip_files+=("$f")
+                [ "$QUIET" = false ] && echo -e "${YELLOW}SKIP${NC}  $f (output exists)"
+                log "SKIP $f (output exists, pre-scan)"
+            else
+                new_all_files+=("$f")
+            fi
+        done
+
+        all_files=("${new_all_files[@]}")
+        total="${#all_files[@]}"
+    fi
+}
+
+pre_scan_transcripts
+
+# Adjust total and info after pre-scan
+if [ "$total" -eq 0 ]; then
+    warn "All $((pre_skip_count + 0)) file(s) already transcribed — nothing to do."
+    exit 0
+fi
+
+info "Found $total file(s) to process (skipped $pre_skip_count already transcribed)"
 [ -n "$LOG_FILE" ] && echo -e "  Log:     ${CYAN}$LOG_FILE${NC}"
 
 
@@ -659,7 +787,7 @@ else
         echo -e "${CYAN}  → ${processed}/${total} files processed (${pct}%)${NC}"
         case "$code" in
             0) count_passed=$((count_passed + 1))
-               if [ "$COOLDOWN" -gt 0 ] && [ "$processed" -lt "$total" ]; then
+               if [ "$DRY_RUN" = false ] && [ "$COOLDOWN" -gt 0 ] && [ "$processed" -lt "$total" ]; then
                    info "Cooling down for ${COOLDOWN}s..."
                    set +e; sleep "$COOLDOWN"; set -e
                fi ;;
