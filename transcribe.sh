@@ -105,7 +105,6 @@ handle_sigint() {
     echo "" >&2
     warn "Ctrl+C pressed — finishing current file, then stopping"
     warn "Press Ctrl+C again to force-cancel immediately"
-    release_lock
 }
 trap handle_sigint INT
 
@@ -113,7 +112,7 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [options] [path ...]
 
-Transcribe video/audio files using whisper.cpp (v1.9.1).
+Transcribe video/audio files using whisper.cpp.
 
 Options:
   -m, --model PATH       Model file or alias (tiny/base/small/medium/large-v3/turbo/turbo-q5, default: large-v3-turbo-q5)
@@ -133,7 +132,8 @@ Options:
       --vad              Enable voice activity detection
       --vad-model PATH   VAD model file (required with --vad)
       --translate        Translate to English
-      --no-gpu           Disable GPU inference
+      --gpu              Enable GPU inference (default: CPU; GPU picks the Vulkan/OpenVINO ggml backend)
+      --no-gpu           Disable GPU inference (default)
       --no-flash-attn    Disable flash attention
       --no-convert       Skip ffmpeg conversion for video containers
       --keep-wav         Keep converted WAV file for debugging
@@ -147,7 +147,7 @@ EOF
 
 # --- Parse args ---
 TEMP=$(getopt -o bm:t:l:p:f:o:s:S:nqRvL:h \
-    --long model:,threads:,lang:,parallel:,formats:,outdir:,min-size:,max-size:,no-skip,no-recursive,dry-run,quiet,verbose,many-vids,background,keep-wav,vad,vad-model:,translate,no-gpu,no-flash-attn,no-convert,print-progress,cooldown:,log:,help \
+    --long model:,threads:,lang:,parallel:,formats:,outdir:,min-size:,max-size:,no-skip,no-recursive,dry-run,quiet,verbose,many-vids,background,keep-wav,vad,vad-model:,translate,gpu,no-gpu,no-flash-attn,no-convert,print-progress,cooldown:,log:,help \
     -n "$(basename "$0")" -- "$@") || { usage; exit 1; }
 eval set -- "$TEMP"
 
@@ -171,6 +171,7 @@ while true; do
         --vad)               VAD=true; shift ;;
         --vad-model)         VAD_MODEL="$2"; shift 2 ;;
         --translate)         TRANSLATE=true; shift ;;
+        --gpu)               NO_GPU=false; shift ;;
         --no-gpu)            NO_GPU=true; shift ;;
         --no-flash-attn)     NO_FLASH_ATTN=true; shift ;;
         --no-convert)        FFMPEG_CONVERT=false; shift ;;
@@ -216,7 +217,19 @@ TARGETS=("${@:-.}")
 WHISPER_BIN="${WHISPER_BIN:-whisper-cli}"
 
 build_whisper_cli() {
-    local tmp_dir deps_help
+    local tmp_dir deps_help rc
+
+    # Preferred on Arch: the official packages (one whisper-cli binary,
+    # ggml backends are separate packages loaded at runtime).
+    if command -v pacman &>/dev/null; then
+        info "Installing whisper-cpp (with Vulkan + OpenVINO ggml backends) via pacman..."
+        if sudo pacman -S --needed whisper-cpp ggml-vulkan ggml-openvino && command -v whisper-cli &>/dev/null; then
+            ok "Installed whisper-cli via pacman: $(command -v whisper-cli)"
+            return 0
+        fi
+        warn "pacman install failed, falling back to building from source"
+    fi
+
     deps_help=$(detect_distro_deps)
     command -v git &>/dev/null || { err "git not found. $deps_help"; return 1; }
     command -v cmake &>/dev/null || { err "cmake not found. $deps_help"; return 1; }
@@ -233,25 +246,29 @@ build_whisper_cli() {
     (
         cd "$tmp_dir" || exit 1
         info "Configuring build..."
-        cmake -B build -DCMAKE_BUILD_TYPE=Release || exit 1
+        # Install whisper-cli AND its shared libs (libwhisper/libggml) to
+        # /usr/local with a proper rpath. Never copy the bare binary to
+        # /usr/bin: it will not find its libraries.
+        cmake -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_INSTALL_RPATH=/usr/local/lib || exit 1
         info "Compiling (this may take a few minutes)..."
         cmake --build build -j || exit 1
         if [ -f build/bin/whisper-cli ]; then
-            if sudo cp build/bin/whisper-cli /usr/bin/whisper-cli; then
-                ok "Installed to /usr/bin/whisper-cli"
-            else
-                err "Install failed. Try: sudo cp $tmp_dir/build/bin/whisper-cli /usr/bin/"
-                exit 1
-            fi
+            sudo cmake --install build || exit 1
+            sudo ldconfig
+            ok "Installed whisper-cli and libraries to /usr/local"
         else
             err "Binary not found after build."
             ls build/bin/ 2>/dev/null
             exit 1
         fi
     )
-    local rc
     rc=$?
     rm -rf "$tmp_dir"
+    hash -r 2>/dev/null || true
+    [ "$rc" -eq 0 ] && command -v whisper-cli &>/dev/null || rc=1
     return "$rc"
 }
 
@@ -439,8 +456,6 @@ run_whisper() {
     fi
     local -a cmd=("$WHISPER_BIN" -t "$THREADS" -f "$f" -m "$MODEL")
 
-    [ "$VERBOSE" = true ] && echo "       ${cmd[*]}" >&2
-
     [ "$LANGUAGE" != "auto" ] && cmd+=(-l "$LANGUAGE")
     [ "$TRANSLATE" = true ] && cmd+=(-tr)
     [ "$NO_GPU" = true ] && cmd+=(-ng)
@@ -476,6 +491,8 @@ run_whisper() {
         out_base="${orig_f%.*}"
     fi
     cmd+=(-of "$out_base")
+
+    [ "$VERBOSE" = true ] && echo "       ${cmd[*]}" >&2
 
     local had_errexit=false
     shopt -qo errexit && had_errexit=true

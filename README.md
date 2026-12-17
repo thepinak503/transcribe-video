@@ -21,18 +21,29 @@ For example, if you have a file called `lecture.mp4`, the script will create:
 ### 1. whisper.cpp (`whisper-cli`)
 This is the actual AI engine that does the transcribing.
 
+**Arch Linux (recommended):**
+```bash
+sudo pacman -S whisper-cpp ggml-vulkan ggml-openvino
+```
+One `whisper-cli` binary; the ggml backends (CPU, Vulkan, OpenVINO) are
+separate runtime packages — install the ones you want. No manual library
+setup or `ld.so.conf` entry is needed with the packaged build.
+
 **Install from source:**
 ```bash
-git clone https://github.com/ggerganov/whisper.cpp
+git clone https://github.com/ggml-org/whisper.cpp.git
 cd whisper.cpp
-make -j
-sudo make install
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+sudo cmake --install build
+sudo ldconfig
 ```
 
 ### 2. ffmpeg
 Used to extract audio from video files (whisper.cpp only reads audio formats natively).
 
 ```bash
+sudo pacman -S ffmpeg         # Arch Linux
 sudo apt install ffmpeg       # Ubuntu/Debian
 brew install ffmpeg           # macOS
 ```
@@ -40,13 +51,14 @@ brew install ffmpeg           # macOS
 ### 3. Model file (the AI brain)
 A pre-trained model that whisper.cpp uses to recognize speech.
 
-The script looks for the model at `~/models/ggml-large-v3-turbo-q5_0.bin` by default.
+The script looks for the model at `~/Whisper Models/ggml-large-v3-turbo-q5_0.bin` by default.
 
 If the model is missing, the script will ask if you want to download it automatically.
 
 **Manual download:**
 ```bash
-curl -L -o ~/models/ggml-large-v3-turbo-q5_0.bin \
+mkdir -p ~/Whisper\ Models
+curl -L -o ~/Whisper\ Models/ggml-large-v3-turbo-q5_0.bin \
   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
 ```
 
@@ -73,7 +85,7 @@ That's it. The script will find all supported files, transcribe them one by one,
 
 | Option | What it does |
 |--------|-------------|
-| `-m, --model PATH` | Use a different model file (default: `~/models/ggml-large-v3-turbo-q5_0.bin`) |
+| `-m, --model PATH` | Use a different model file (default: `~/Whisper Models/ggml-large-v3-turbo-q5_0.bin`) |
 | `-t, --threads NUM` | How many CPU threads to use (default: all available cores) |
 | `-l, --lang LANG` | Language code like `en`, `hi`, `es` or `auto` to detect (default: auto) |
 | `-p, --parallel NUM` | Transcribe multiple files at once (default: 1) |
@@ -88,8 +100,11 @@ That's it. The script will find all supported files, transcribe them one by one,
 | `--vad` | Voice Activity Detection (skip silent parts) |
 | `--vad-model PATH` | VAD model file (required with `--vad`) |
 | `--translate` | Translate speech to English |
-| `--no-gpu` | Disable GPU (use CPU only) |
+| `--gpu` | Enable GPU inference (Vulkan/OpenVINO ggml backend) |
+| `--no-gpu` | Disable GPU (use CPU only; this is the default) |
 | `--no-flash-attn` | Disable flash attention |
+| `--cooldown SECS` | Pause between files to avoid thermal throttling (default: 120) |
+| `-b, --background` | Run in the background, logging to `~/transcribe-<date>.log` |
 | `--no-convert` | Skip ffmpeg conversion (only useful for native audio files) |
 | `--print-progress` | Show whisper.cpp's detailed progress |
 | `-L, --log FILE` | Write a log of what was processed |
@@ -140,6 +155,14 @@ That's it. The script will find all supported files, transcribe them one by one,
 
 whisper.cpp is installed but the system can't find its library. Fix:
 
+- **Arch packaged install** (`pacman -S whisper-cpp`): libraries live in
+  `/usr/lib` — no `ld.so.conf` entry needed. If a stale
+  `/etc/ld.so.conf.d/whisper.conf` pointing at `/usr/local/lib` exists,
+  remove it, then run `sudo ldconfig` (a leftover manual build there will
+  shadow the packaged libraries and can crash `whisper-cli`).
+- **Source install to `/usr/local`:** register the library directory, then
+  refresh the cache:
+
 ```bash
 echo /usr/local/lib | sudo tee /etc/ld.so.conf.d/whisper.conf
 sudo ldconfig
@@ -157,6 +180,6 @@ ffmpeg is not installed. Run `sudo apt install ffmpeg` or equivalent.
 
 ## Reference
 
-- [whisper.cpp GitHub](https://github.com/ggerganov/whisper.cpp) — The C++ inference engine
+- [whisper.cpp GitHub](https://github.com/ggml-org/whisper.cpp) — The C++ inference engine
 - [whisper.cpp Models on Hugging Face](https://huggingface.co/ggerganov/whisper.cpp) — Pre-trained model downloads
 - [OpenAI Whisper](https://github.com/openai/whisper) — The original research model
